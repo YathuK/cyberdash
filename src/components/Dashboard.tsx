@@ -10,6 +10,7 @@ import PlutoBrowser from "./PlutoBrowser";
 import WasmPlayerDirect from "./WasmPlayerDirect";
 import { getSessionId } from "@/lib/session";
 import { listResume, clearPosition, type ResumeItem } from "@/lib/resume";
+import { installAudioUnlock } from "@/lib/sharedAudio";
 
 interface App {
   id: string;
@@ -47,6 +48,7 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => { fetchApps(); }, [fetchApps]);
+  useEffect(() => { installAudioUnlock(); }, []);
 
   // Refresh the Keep Watching row on load and whenever a player closes.
   useEffect(() => {

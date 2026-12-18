@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useCallback } from "react";
 import { savePosition, getPosition, clearPosition, type ResumeKind } from "@/lib/resume";
+import { claimSharedAudio, releaseSharedAudio } from "@/lib/sharedAudio";
 
 interface WasmPlayerProps {
   videoId: string;
@@ -72,7 +73,9 @@ function parseHeader(b: Uint8Array): Omit<StreamHeader, "init"> | null {
 
 export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, onClose, onError, onRetry, resumeKind }: WasmPlayerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
+  // The app-wide audio element, already unlocked by the tap that opened this
+  // player. Claimed in the playback effect below.
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   // YouTube videos key by id; Einthusan/Pluto direct streams key by title.
   const resumeKey = videoId || title;
   // Saved position waiting to be applied once playback is ready; consumed once.
@@ -372,6 +375,7 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
     s.cancelled = false;
     s.started = false;
     s.framesDrawn = 0;
+    audioRef.current = claimSharedAudio();
     resumePendingRef.current = getPosition(resumeKey);
 
     async function init() {
@@ -486,7 +490,7 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
         // For DASH-split YouTube, audioStreamUrl is a small audio-only m4a,
         // which is much smaller than the muxed video file.
         const audio = audioRef.current;
-        if (audio) {
+        if (audio && !s.cancelled) {
           audio.src = audioStreamUrl || streamUrl;
           audio.load();
         }
@@ -691,6 +695,7 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
       clearInterval(saveId);
       window.removeEventListener("pagehide", saveNow);
       audioEl?.removeEventListener("error", onAudioError);
+      releaseSharedAudio();
       clearInterval(stallCheckId);
       if (seekTimerRef.current) clearTimeout(seekTimerRef.current);
       try { s.fetchAbort?.abort(); } catch {}
@@ -769,7 +774,6 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
         }}>Close</button>
       </div>
 
-      <audio ref={audioRef} preload="auto" style={{ display: "none" }} />
 
 
       <div style={{ flex: 1, position: "relative", background: "#000", overflow: "hidden" }} onClick={togglePlay}>
