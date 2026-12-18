@@ -109,6 +109,8 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
     // Set while a seek is loading: frames before it are dropped and audio is
     // held paused until the first frame at the target is decoded.
     seekTargetUs: null as number | null,
+    lastAudioResync: 0,
+    audioRetries: 0,
     seekStartedAt: 0,
     onFrame: null as ((frame: VideoFrame) => void) | null,
     // Playhead in seconds, from the last DRAWN frame. The source of truth for
@@ -141,8 +143,18 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
         audio.currentTime = s.posSec;
       }
     } catch { /* metadata not ready yet — play below still works from 0 */ }
-    audio.play().then(() => setNeedsAudioTap(false)).catch(() => setNeedsAudioTap(true));
+    audio.muted = false;
+    audio.play().then(() => { s.audioRetries = 0; setNeedsAudioTap(false); }).catch((e) => {
+      // Only a real autoplay block needs the user. Anything else (play()
+      // interrupted by a seek or reload) is transient: try again shortly.
+      if (e?.name === "NotAllowedError") { setNeedsAudioTap(true); return; }
+      if (s.audioRetries++ < 5) {
+        setTimeout(() => { if (audio.paused && !s.paused && !s.cancelled) tryPlayAudioRef.current(false); }, 800);
+      }
+    });
   }, []);
+  const tryPlayAudioRef = useRef(tryPlayAudio);
+  tryPlayAudioRef.current = tryPlayAudio;
 
   const renderLoop = useCallback(() => {
     const s = stateRef.current;
@@ -156,11 +168,25 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
     const audio = audioRef.current;
     let elapsedUs: number;
 
-    if (audio && audio.currentTime > 0 && !audio.paused) {
-      elapsedUs = audio.currentTime * 1_000_000;
+    // Audio is the clock only while it is really advancing. While it is
+    // blocked, buffering or seeking, the wall clock carries the picture so a
+    // slow audio track can never freeze the video.
+    const now = performance.now();
+    const wallUs = (now - s.startTime) * 1000;
+    const audioLive = !!audio && !audio.paused && !audio.muted && !audio.seeking && audio.readyState >= 3 && audio.currentTime > 0;
+    if (audio && audioLive && s.seekTargetUs == null) {
+      const audioUs = audio.currentTime * 1_000_000;
+      if (wallUs - audioUs > 750_000 && now - s.lastAudioResync > 5000) {
+        // Audio fell behind while it was stalled: jump it forward to the picture.
+        s.lastAudioResync = now;
+        try { audio.currentTime = wallUs / 1_000_000; } catch {}
+        elapsedUs = wallUs;
+      } else {
+        elapsedUs = audioUs;
+        s.startTime = now - audio.currentTime * 1000; // keep the wall clock in step
+      }
     } else {
-      // Fallback to wall clock if audio not playing yet
-      elapsedUs = (performance.now() - s.startTime) * 1000;
+      elapsedUs = wallUs;
     }
 
     // Drop frames that are too late (more than 200ms behind)
@@ -250,9 +276,11 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
 
     // Hold audio until video at the target is ready; otherwise it plays over
     // a frozen canvas while the new range loads.
+    // The audio element is never paused for a seek: a later play() outside a
+    // tap can be refused on phones. It keeps running muted from the target.
     if (audio) {
-      audio.pause();
-      audio.currentTime = targetTime;
+      if (!audio.paused) audio.muted = true;
+      try { audio.currentTime = targetTime; } catch {}
     }
     s.seekTargetUs = targetTime * 1_000_000;
     s.seekStartedAt = performance.now();
@@ -376,6 +404,7 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
     s.started = false;
     s.framesDrawn = 0;
     audioRef.current = claimSharedAudio();
+    audioRef.current.muted = false;
     resumePendingRef.current = getPosition(resumeKey);
 
     async function init() {
@@ -401,7 +430,15 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
             s.startTime = performance.now() - frame.timestamp / 1000;
             s.lastFrameAt = performance.now();
             setLoading(false);
-            if (s.started) tryPlayAudio(false);
+            const audio = audioRef.current;
+            if (audio && s.started) {
+              // Audio ran ahead (muted) while video loaded; that stretch is
+              // buffered, so pulling it back to the picture is instant.
+              const t = frame.timestamp / 1_000_000;
+              try { if (Math.abs(audio.currentTime - t) > 0.3) audio.currentTime = t; } catch {}
+              audio.muted = false;
+              if (audio.paused) tryPlayAudio(false);
+            }
           }
           s.frameQueue.push(frame);
           // Start after 5 frames decoded
@@ -752,7 +789,11 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
   };
   const onSeekEnd = (e: React.MouseEvent | React.TouchEvent) => { e.stopPropagation(); setSeeking(false); };
 
-  const fmt = (sec: number) => !isFinite(sec) ? "0:00" : `${Math.floor(sec / 60)}:${Math.floor(sec % 60).toString().padStart(2, "0")}`;
+  const fmt = (sec: number) => {
+    if (!isFinite(sec)) return "0:00";
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), ss = Math.floor(sec % 60).toString().padStart(2, "0");
+    return h > 0 ? `${h}:${m.toString().padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+  };
 
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 100, background: "#000", display: "flex", flexDirection: "column" }}>
@@ -781,19 +822,16 @@ export default function WasmPlayer({ videoId, title, streamUrl, audioStreamUrl, 
 
         {/* Autoplay policy blocked the audio track — needs one real tap. */}
         {needsAudioTap && !loading && !error && (
-          <button onClick={(e) => { e.stopPropagation(); tryPlayAudio(true); }} style={{
-            position: "absolute", top: 16, right: 16, zIndex: 3,
-            display: "flex", alignItems: "center", gap: 10,
-            padding: "14px 24px", minHeight: 52,
-            background: "rgba(34,211,238,0.18)", color: "#22d3ee",
-            border: "2px solid rgba(34,211,238,0.5)", borderRadius: 12,
-            fontSize: 17, fontWeight: 700, cursor: "pointer",
-            boxShadow: "0 4px 24px rgba(0,0,0,0.6)",
+          <button aria-label="Turn sound on" onClick={(e) => { e.stopPropagation(); tryPlayAudio(true); }} style={{
+            position: "absolute", top: 12, right: 12, zIndex: 3,
+            width: 44, height: 44, padding: 0,
+            display: "flex", alignItems: "center", justifyContent: "center",
+            background: "rgba(0,0,0,0.55)", border: "1px solid rgba(34,211,238,0.5)", borderRadius: 999,
+            cursor: "pointer",
           }}>
             <svg width={22} height={22} viewBox="0 0 24 24" fill="#22d3ee">
-              <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4.03v8.05A4.5 4.5 0 0 0 16.5 12zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" />
+              <path d="M3 9v6h4l5 5V4L7 9H3zm13.59 3L14 9.41 15.41 8 18 10.59 20.59 8 22 9.41 19.41 12 22 14.59 20.59 16 18 13.41 15.41 16 14 14.59 16.59 12z" />
             </svg>
-            Tap for sound
           </button>
         )}
 

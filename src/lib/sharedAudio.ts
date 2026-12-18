@@ -69,6 +69,7 @@ export function releaseSharedAudio() {
   if (!el) return;
   try {
     el.pause();
+    el.muted = false;
     el.removeAttribute("src");
     el.load();
   } catch { /* element may already be gone */ }
